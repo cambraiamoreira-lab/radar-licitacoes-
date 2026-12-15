@@ -13,6 +13,8 @@ URL_API = "https://pncp.gov.br/api/consulta/v1/contratacoes/proposta"
 FUSO = ZoneInfo("America/Sao_Paulo")
 TAMANHOS_DE_PAGINA = [500, 100, 50]
 MAX_PAGINAS = 60
+ESPERAS_ENTRE_TENTATIVAS = [3, 10, 25, 60]
+PAUSA_ENTRE_PAGINAS = 1.0
 SITUACAO_ATIVA = "Divulgada no PNCP"
 MAX_RESULTADOS_NA_TELA = 50
 
@@ -38,10 +40,11 @@ class ErroApi(Exception):
 # Busca de dados no PNCP
 # ---------------------------------------------------------------
 def pedir_pagina(parametros):
-    """Faz uma consulta ao PNCP, com até 3 tentativas."""
+    """Faz uma consulta ao PNCP. Se ele pedir calma (erro 429), espera e tenta de novo."""
     ultimo_erro = "erro desconhecido"
     ultimo_status = None
-    for _ in range(3):
+    for tentativa in range(len(ESPERAS_ENTRE_TENTATIVAS) + 1):
+        espera = ESPERAS_ENTRE_TENTATIVAS[min(tentativa, len(ESPERAS_ENTRE_TENTATIVAS) - 1)]
         try:
             resposta = requests.get(
                 URL_API, params=parametros, headers=CABECALHOS, timeout=60
@@ -54,9 +57,13 @@ def pedir_pagina(parametros):
             ultimo_erro = "o PNCP respondeu com o código " + str(resposta.status_code)
             if resposta.status_code in (400, 404, 422):
                 break
+            aviso = resposta.headers.get("Retry-After", "")
+            if aviso.isdigit():
+                espera = max(espera, min(int(aviso), 90))
         except (requests.RequestException, ValueError) as erro:
             ultimo_erro = str(erro)
-        time.sleep(2)
+        if tentativa < len(ESPERAS_ENTRE_TENTATIVAS):
+            time.sleep(espera)
     raise ErroApi(ultimo_erro, ultimo_status)
 
 
@@ -83,6 +90,7 @@ def buscar_editais(data_final):
     total_registros = int(primeira.get("totalRegistros", len(editais)) or 0)
 
     for pagina in range(2, min(total_paginas, MAX_PAGINAS) + 1):
+        time.sleep(PAUSA_ENTRE_PAGINAS)
         dados = pedir_pagina(
             {"dataFinal": data_final, "pagina": pagina, "tamanhoPagina": tamanho_usado}
         )
@@ -212,14 +220,20 @@ def main():
     agora = datetime.now(FUSO).replace(tzinfo=None)
     data_final = (agora + timedelta(days=dias)).strftime("%Y%m%d")
 
-    with st.spinner("Consultando o PNCP. Isso pode levar cerca de um minuto…"):
+    with st.spinner("Consultando o PNCP. Isso pode levar alguns minutos na primeira busca…"):
         try:
             editais, total = buscar_editais(data_final)
         except ErroApi as erro:
-            st.error(
-                "Não consegui consultar o PNCP agora (" + str(erro) + "). "
-                "Tente de novo em alguns minutos."
-            )
+            if erro.status == 429:
+                st.error(
+                    "O PNCP limitou o número de consultas (código 429). "
+                    "Espere uns 2 minutos e toque em Buscar editais de novo."
+                )
+            else:
+                st.error(
+                    "Não consegui consultar o PNCP agora (" + str(erro) + "). "
+                    "Tente de novo em alguns minutos."
+                )
             return
 
     if len(editais) < total:
