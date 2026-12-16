@@ -58,6 +58,14 @@ def pedir_pagina(parametros):
     raise ErroApi(ultimo_erro)
 
 
+def limpar(texto):
+    """Tira espaços das pontas; texto vazio vira None."""
+    if not isinstance(texto, str):
+        return None
+    texto = texto.strip()
+    return texto or None
+
+
 def resumir(edital):
     """Guarda só os campos que o app usa, para o arquivo ficar pequeno."""
     unidade = edital.get("unidadeOrgao") or {}
@@ -73,6 +81,9 @@ def resumir(edital):
         "prazo": edital.get("dataEncerramentoProposta"),
         "ano": edital.get("anoCompra"),
         "sequencial": edital.get("sequencialCompra"),
+        "link_origem": limpar(edital.get("linkSistemaOrigem")),
+        "link_eletronico": limpar(edital.get("linkProcessoEletronico")),
+        "publicado_por": limpar(edital.get("usuarioNome")),
     }
 
 
