@@ -1,27 +1,18 @@
-import time
+import json
 import unicodedata
 from datetime import datetime, timedelta
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
-import requests
 import streamlit as st
 
 # ---------------------------------------------------------------
 # Configurações do radar
 # ---------------------------------------------------------------
-URL_API = "https://pncp.gov.br/api/consulta/v1/contratacoes/proposta"
+ARQUIVO_DADOS = Path(__file__).parent / "dados" / "editais.json"
 FUSO = ZoneInfo("America/Sao_Paulo")
-TAMANHOS_DE_PAGINA = [500, 100, 50]
-MAX_PAGINAS = 60
-ESPERAS_ENTRE_TENTATIVAS = [3, 10, 25, 60]
-PAUSA_ENTRE_PAGINAS = 1.0
-SITUACAO_ATIVA = "Divulgada no PNCP"
 MAX_RESULTADOS_NA_TELA = 50
-
-CABECALHOS = {
-    "Accept": "application/json",
-    "User-Agent": "Mozilla/5.0 (compatible; RadarLicitacoes/1.0)",
-}
+HORAS_PARA_AVISAR_DESATUALIZADO = 48
 
 ESTADOS = [
     "AC", "AL", "AM", "AP", "BA", "CE", "DF", "ES", "GO", "MA", "MG",
@@ -30,76 +21,18 @@ ESTADOS = [
 ]
 
 
-class ErroApi(Exception):
-    def __init__(self, mensagem, status=None):
-        super().__init__(mensagem)
-        self.status = status
-
-
 # ---------------------------------------------------------------
-# Busca de dados no PNCP
+# Leitura dos dados (gerados todo dia pelo robô)
 # ---------------------------------------------------------------
-def pedir_pagina(parametros):
-    """Faz uma consulta ao PNCP. Se ele pedir calma (erro 429), espera e tenta de novo."""
-    ultimo_erro = "erro desconhecido"
-    ultimo_status = None
-    for tentativa in range(len(ESPERAS_ENTRE_TENTATIVAS) + 1):
-        espera = ESPERAS_ENTRE_TENTATIVAS[min(tentativa, len(ESPERAS_ENTRE_TENTATIVAS) - 1)]
-        try:
-            resposta = requests.get(
-                URL_API, params=parametros, headers=CABECALHOS, timeout=60
-            )
-            if resposta.status_code == 204:
-                return {"data": [], "totalPaginas": 0, "totalRegistros": 0}
-            if resposta.status_code == 200:
-                return resposta.json()
-            ultimo_status = resposta.status_code
-            ultimo_erro = "o PNCP respondeu com o código " + str(resposta.status_code)
-            if resposta.status_code in (400, 404, 422):
-                break
-            aviso = resposta.headers.get("Retry-After", "")
-            if aviso.isdigit():
-                espera = max(espera, min(int(aviso), 90))
-        except (requests.RequestException, ValueError) as erro:
-            ultimo_erro = str(erro)
-        if tentativa < len(ESPERAS_ENTRE_TENTATIVAS):
-            time.sleep(espera)
-    raise ErroApi(ultimo_erro, ultimo_status)
-
-
-@st.cache_data(ttl=3600, show_spinner=False)
-def buscar_editais(data_final):
-    """Baixa todos os editais com proposta aberta até a data final (AAAAMMDD)."""
-    primeira = None
-    tamanho_usado = None
-    for tamanho in TAMANHOS_DE_PAGINA:
-        try:
-            primeira = pedir_pagina(
-                {"dataFinal": data_final, "pagina": 1, "tamanhoPagina": tamanho}
-            )
-            tamanho_usado = tamanho
-            break
-        except ErroApi as erro:
-            if erro.status != 400:
-                raise
-    if primeira is None:
-        raise ErroApi("o PNCP não aceitou nenhum tamanho de página", 400)
-
-    editais = list(primeira.get("data", []))
-    total_paginas = int(primeira.get("totalPaginas", 1) or 1)
-    total_registros = int(primeira.get("totalRegistros", len(editais)) or 0)
-
-    for pagina in range(2, min(total_paginas, MAX_PAGINAS) + 1):
-        time.sleep(PAUSA_ENTRE_PAGINAS)
-        dados = pedir_pagina(
-            {"dataFinal": data_final, "pagina": pagina, "tamanhoPagina": tamanho_usado}
-        )
-        lote = dados.get("data", [])
-        if not lote:
-            break
-        editais.extend(lote)
-
-    return editais, total_registros
+@st.cache_data(ttl=600, show_spinner=False)
+def carregar_dados():
+    if not ARQUIVO_DADOS.exists():
+        raise FileNotFoundError("arquivo de dados não encontrado")
+    with open(ARQUIVO_DADOS, encoding="utf-8") as arquivo:
+        dados = json.load(arquivo)
+    if "editais" not in dados:
+        raise ValueError("arquivo de dados sem a lista de editais")
+    return dados
 
 
 # ---------------------------------------------------------------
@@ -123,19 +56,17 @@ def separar_palavras(texto):
     return [p for p in partes if p]
 
 
-def filtrar(editais, palavras, uf, agora):
+def filtrar(editais, palavras, uf, agora, limite):
+    """Mantém os editais que combinam com a busca e vencem entre agora e o limite."""
     resultado = []
     for edital in editais:
-        if edital.get("situacaoCompraNome") != SITUACAO_ATIVA:
+        if uf != "Todos" and edital.get("uf") != uf:
             continue
-        unidade = edital.get("unidadeOrgao") or {}
-        if uf != "Todos" and unidade.get("ufSigla") != uf:
-            continue
-        objeto = sem_acento(edital.get("objetoCompra"))
+        objeto = sem_acento(edital.get("objeto"))
         if palavras and not any(p in objeto for p in palavras):
             continue
-        prazo = ler_data(edital.get("dataEncerramentoProposta"))
-        if prazo is None or prazo < agora:
+        prazo = ler_data(edital.get("prazo"))
+        if prazo is None or prazo < agora or prazo > limite:
             continue
         item = dict(edital)
         item["_prazo"] = prazo
@@ -145,9 +76,9 @@ def filtrar(editais, palavras, uf, agora):
 
 
 def montar_link(edital):
-    cnpj = (edital.get("orgaoEntidade") or {}).get("cnpj")
-    ano = edital.get("anoCompra")
-    sequencial = edital.get("sequencialCompra")
+    cnpj = edital.get("cnpj")
+    ano = edital.get("ano")
+    sequencial = edital.get("sequencial")
     if cnpj and ano and sequencial:
         return "https://pncp.gov.br/app/editais/" + str(cnpj) + "/" + str(ano) + "/" + str(sequencial)
     return None
@@ -173,23 +104,32 @@ def formatar_prazo(prazo, agora):
     return quando + " (" + faltam + ")"
 
 
+def descrever_atualizacao(dados, agora):
+    """Devolve (texto, desatualizado) sobre a última coleta do robô."""
+    atualizado = ler_data(dados.get("atualizado_em"))
+    if atualizado is None:
+        return "Data da última atualização desconhecida.", True
+    texto = "Dados atualizados em " + atualizado.strftime("%d/%m/%Y às %H:%M") + "."
+    horas = (agora - atualizado).total_seconds() / 3600
+    return texto, horas > HORAS_PARA_AVISAR_DESATUALIZADO
+
+
 # ---------------------------------------------------------------
 # Tela do app
 # ---------------------------------------------------------------
 def mostrar_edital(edital, agora):
-    unidade = edital.get("unidadeOrgao") or {}
-    orgao = (edital.get("orgaoEntidade") or {}).get("razaoSocial", "Órgão não informado")
-    cidade = unidade.get("municipioNome", "")
-    uf = unidade.get("ufSigla", "")
-    objeto = (edital.get("objetoCompra") or "").strip()
+    orgao = edital.get("orgao") or "Órgão não informado"
+    cidade = edital.get("cidade") or ""
+    uf = edital.get("uf") or ""
+    objeto = (edital.get("objeto") or "").strip()
     if len(objeto) > 400:
         objeto = objeto[:400] + "…"
 
     with st.container(border=True):
         st.markdown("**" + objeto + "**")
         st.write(orgao + " — " + cidade + "/" + uf)
-        st.write("Modalidade: " + str(edital.get("modalidadeNome", "—")))
-        st.write("Valor estimado: " + formatar_valor(edital.get("valorTotalEstimado")))
+        st.write("Modalidade: " + str(edital.get("modalidade") or "—"))
+        st.write("Valor estimado: " + formatar_valor(edital.get("valor")))
         st.write("Prazo para propostas: " + formatar_prazo(edital["_prazo"], agora))
         link = montar_link(edital)
         if link:
@@ -204,6 +144,31 @@ def main():
         "para você e ordenados pelo prazo."
     )
 
+    agora = datetime.now(FUSO).replace(tzinfo=None)
+
+    try:
+        dados = carregar_dados()
+    except FileNotFoundError:
+        st.error(
+            "Ainda não existe nenhum arquivo de dados. Rode o robô em "
+            "Actions > Coletar editais > Run workflow e espere ele terminar."
+        )
+        return
+    except (ValueError, OSError):
+        st.error("O arquivo de dados está com problema. Rode o robô de novo para refazê-lo.")
+        return
+
+    texto_atualizacao, desatualizado = descrever_atualizacao(dados, agora)
+    st.caption(
+        texto_atualizacao + " O PNCP listava " + str(dados.get("total_informado", "?"))
+        + " compras abertas na coleta; " + str(len(dados["editais"])) + " estão ativas na base."
+    )
+    if desatualizado:
+        st.warning(
+            "Os dados estão com mais de 2 dias. O robô diário pode ter falhado; "
+            "confira em Actions no GitHub."
+        )
+
     with st.form("filtros"):
         palavras_texto = st.text_input(
             "Palavras-chave (separe por vírgula)",
@@ -217,33 +182,9 @@ def main():
         st.info("Escolha as palavras-chave e toque em Buscar editais.")
         return
 
-    agora = datetime.now(FUSO).replace(tzinfo=None)
-    data_final = (agora + timedelta(days=dias)).strftime("%Y%m%d")
-
-    with st.spinner("Consultando o PNCP. Isso pode levar alguns minutos na primeira busca…"):
-        try:
-            editais, total = buscar_editais(data_final)
-        except ErroApi as erro:
-            if erro.status == 429:
-                st.error(
-                    "O PNCP limitou o número de consultas (código 429). "
-                    "Espere uns 2 minutos e toque em Buscar editais de novo."
-                )
-            else:
-                st.error(
-                    "Não consegui consultar o PNCP agora (" + str(erro) + "). "
-                    "Tente de novo em alguns minutos."
-                )
-            return
-
-    if len(editais) < total:
-        st.warning(
-            "O PNCP informou " + str(total) + " registros, mas só consegui ler "
-            + str(len(editais)) + ". Alguns editais podem não aparecer."
-        )
-
+    limite = agora + timedelta(days=dias)
     palavras = separar_palavras(palavras_texto)
-    achados = filtrar(editais, palavras, uf, agora)
+    achados = filtrar(dados["editais"], palavras, uf, agora, limite)
 
     if not achados:
         st.warning(
