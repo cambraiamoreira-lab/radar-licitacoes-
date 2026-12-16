@@ -1,7 +1,9 @@
 import json
+import re
 import unicodedata
 from datetime import datetime, timedelta
 from pathlib import Path
+from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
 import streamlit as st
@@ -19,6 +21,27 @@ ESTADOS = [
     "MS", "MT", "PA", "PB", "PE", "PI", "PR", "RJ", "RN", "RO", "RR",
     "RS", "SC", "SE", "SP", "TO",
 ]
+
+# Endereço (parte dele) -> nome da plataforma. O que não estiver aqui
+# aparece com o próprio endereço do site.
+PLATAFORMAS = [
+    ("comprasnet", "Compras.gov.br"),
+    ("compras.gov.br", "Compras.gov.br"),
+    ("licitardigital.com.br", "Licitar Digital"),
+    ("ammlicita.org.br", "AMM Licita"),
+    ("centraldecompras.pb.gov.br", "Central de Compras da Paraíba"),
+    ("bll.org.br", "BLL Compras"),
+    ("bnc.org.br", "BNC - Bolsa Nacional de Compras"),
+    ("licitanet.com.br", "Licitanet"),
+    ("portaldecompraspublicas.com.br", "Portal de Compras Públicas"),
+    ("bbmnet.com.br", "BBMNET"),
+    ("licitacoes-e.com.br", "Licitações-e (Banco do Brasil)"),
+    ("compras.mg.gov.br", "Portal de Compras de Minas Gerais"),
+]
+
+PADRAO_DE_ENDERECO = re.compile(
+    r"^(https?://)?([a-z0-9-]+\.)+[a-z]{2,}(:\d+)?([/?#].*)?$", re.IGNORECASE
+)
 
 
 # ---------------------------------------------------------------
@@ -104,6 +127,48 @@ def formatar_prazo(prazo, agora):
     return quando + " (" + faltam + ")"
 
 
+def normalizar_endereco(texto):
+    """Devolve um endereço de site pronto para clicar, ou None se o texto não for um endereço."""
+    if not isinstance(texto, str):
+        return None
+    texto = texto.strip()
+    if not texto or " " in texto or not PADRAO_DE_ENDERECO.match(texto):
+        return None
+    if not texto.lower().startswith(("http://", "https://")):
+        texto = "https://" + texto
+    return texto.replace("(", "%28").replace(")", "%29")
+
+
+def identificar_plataforma(edital):
+    """Descobre onde a disputa acontece. Devolve nome, endereço e, se houver, um local escrito."""
+    resposta = {"nome": None, "url": None, "local_escrito": None}
+
+    for campo in ("link_origem", "link_eletronico"):
+        endereco = normalizar_endereco(edital.get(campo))
+        if not endereco:
+            continue
+        analise = urlparse(endereco)
+        dominio = analise.netloc.lower().split(":")[0]
+        if dominio.startswith("www."):
+            dominio = dominio[4:]
+        if dominio.endswith("pncp.gov.br"):
+            continue  # é o próprio PNCP, não diz onde será a disputa
+        referencia = (dominio + analise.path).lower()
+        nome = dominio
+        for pedaco, nome_amigavel in PLATAFORMAS:
+            if pedaco in referencia:
+                nome = nome_amigavel
+                break
+        resposta["nome"] = nome
+        resposta["url"] = endereco
+        return resposta
+
+    texto = edital.get("link_eletronico")
+    if isinstance(texto, str) and texto.strip() and not normalizar_endereco(texto):
+        resposta["local_escrito"] = texto.strip()
+    return resposta
+
+
 def descrever_atualizacao(dados, agora):
     """Devolve (texto, desatualizado) sobre a última coleta do robô."""
     atualizado = ler_data(dados.get("atualizado_em"))
@@ -129,6 +194,25 @@ def mostrar_edital(edital, agora):
         st.markdown("**" + objeto + "**")
         st.write(orgao + " — " + cidade + "/" + uf)
         st.write("Modalidade: " + str(edital.get("modalidade") or "—"))
+        plataforma = identificar_plataforma(edital)
+        if plataforma["nome"]:
+            st.markdown(
+                "Plataforma: **" + plataforma["nome"] + "** · [abrir na plataforma]("
+                + plataforma["url"] + ")"
+            )
+        elif plataforma["local_escrito"]:
+            texto_local = plataforma["local_escrito"]
+            if len(texto_local) > 200:
+                texto_local = texto_local[:200] + "…"
+            st.write("Local informado no edital: " + texto_local)
+        else:
+            aviso = "Plataforma: não informada no PNCP. Confira no edital."
+            if edital.get("publicado_por"):
+                aviso = (
+                    "Plataforma: não informada no PNCP (publicado por "
+                    + edital["publicado_por"] + "). Confira no edital."
+                )
+            st.write(aviso)
         st.write("Valor estimado: " + formatar_valor(edital.get("valor")))
         st.write("Prazo para propostas: " + formatar_prazo(edital["_prazo"], agora))
         link = montar_link(edital)
