@@ -52,7 +52,7 @@ CSS = """
 @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
 
 .block-container, [data-testid="stMainBlockContainer"] {
-  padding-top: 1.2rem !important;
+  padding-top: 4.5rem !important;
   padding-bottom: 3rem !important;
   max-width: 720px !important;
 }
@@ -68,6 +68,13 @@ footer { visibility: hidden; }
   min-height: 3rem;
   border-radius: 12px;
   font-weight: 700;
+}
+[data-testid="stFormSubmitButton"], .stFormSubmitButton,
+[data-testid="stFormSubmitButton"] > div {
+  width: 100% !important;
+}
+[data-testid="stFormSubmitButton"] button, .stFormSubmitButton button {
+  width: 100% !important;
 }
 
 .rd-banner, .rd-banner * , .rd-status, .rd-resultado, .rd-card, .rd-card * {
